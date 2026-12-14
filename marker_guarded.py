@@ -44,7 +44,57 @@ def drop_empty_images(text: str, images: dict) -> tuple[str, dict, list[str]]:
     return text, kept, dropped
 
 
+MODEL_LOAD_PREFIX = "sourceconvert: hf-model "
+
+_SNAPSHOT = re.compile(r"models--(?P<repo>[^/\\]+)[/\\]snapshots[/\\](?P<commit>[0-9a-f]{7,64})(?:[/\\]|$)")
+
+
+def model_from_path(path) -> tuple[str, str] | None:
+    """(repo_id, commit) from a Hugging Face cache path, or None.
+
+    huggingface_hub resolves every download to
+    `<cache>/models--<org>--<name>/snapshots/<commit>/...`; the commit in that
+    path is the revision actually loaded, whatever `refs/main` says later.
+    """
+    m = _SNAPSHOT.search(str(path))
+    if not m:
+        return None
+    return m.group("repo").replace("--", "/", 1), m.group("commit")
+
+
+def record_model_loads(hub) -> None:
+    """Wrap the hub's download entry points to print each model this run loads.
+
+    Must run before marker/surya are imported: surya binds
+    `from huggingface_hub import hf_hub_download` at import time, so a later
+    patch would never be seen. convert.py reads the printed lines into the
+    report's `model_revisions`. A failed resolution prints nothing.
+    """
+    for name in ("hf_hub_download", "snapshot_download"):
+        original = getattr(hub, name, None)
+        if original is None:
+            continue
+
+        def wrapper(*args, __original=original, **kwargs):
+            path = __original(*args, **kwargs)
+            found = model_from_path(path)
+            if found:
+                print(f"{MODEL_LOAD_PREFIX}{found[0]} {found[1]}", file=sys.stderr, flush=True)
+            return path
+
+        setattr(hub, name, wrapper)
+
+
 def main() -> int:
+    try:
+        import huggingface_hub
+    except ImportError:
+        pass
+    else:
+        # Before marker: see record_model_loads. huggingface_hub reads its
+        # env at import, and marker's convert_single sets none of it (only
+        # GRPC/GLOG/MPS variables), so this import changes nothing for marker.
+        record_model_loads(huggingface_hub)
     # Importing convert_single first sets marker's own environment (MPS
     # fallback, log levels) before anything else loads, exactly as
     # marker_single does.

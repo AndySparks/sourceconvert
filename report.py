@@ -91,6 +91,19 @@ class ConversionReport:
     # different claim from 0.
     headings_emitted: int | None = None
     heading_source: str | None = None
+    # Model provenance (marker only; empty/None elsewhere, meaning "not
+    # recorded", not "none used"). `model_revisions` maps each Hugging Face
+    # repo this run loaded to the snapshot commit it loaded, as reported from
+    # inside marker by marker_guarded.py (empty if marker ran unguarded).
+    # Models surya pulls from its own S3 store are not Hub loads and are not
+    # listed.
+    # `backend_versions` holds marker-pdf / surya-ocr as installed beside the
+    # interpreter marker ran under. A change in output quality between two
+    # conversions can then be traced to a model or package change, or ruled
+    # out, from the sidecars alone.
+    model_revisions: dict = field(default_factory=dict)
+    backend_versions: dict = field(default_factory=dict)
+    hf_hub_offline: bool | None = None
     warnings: List[str] = field(default_factory=list)
 
     def to_dict(self) -> dict:
