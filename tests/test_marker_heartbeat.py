@@ -49,7 +49,7 @@ def _heartbeats(text):
 
 def test_quiet_marker_gets_heartbeats_with_tree_cpu(monkeypatch, capsys):
     monkeypatch.setenv(convert.MARKER_HEARTBEAT_ENV, "0.4")
-    rc, _tail, miss = convert._run_marker_once(
+    rc, _tail, miss, _loads = convert._run_marker_once(
         [sys.executable, "-c", SILENT_TREE], dict(os.environ), threading.Lock())
     out = capsys.readouterr().out
     assert rc == 0 and not miss
@@ -62,7 +62,7 @@ def test_quiet_marker_gets_heartbeats_with_tree_cpu(monkeypatch, capsys):
 
 def test_steady_output_suppresses_heartbeats(monkeypatch, capsys):
     monkeypatch.setenv(convert.MARKER_HEARTBEAT_ENV, "0.5")
-    rc, tail, _ = convert._run_marker_once(
+    rc, tail, _, _loads = convert._run_marker_once(
         [sys.executable, "-c", CHATTY], dict(os.environ), threading.Lock())
     out = capsys.readouterr().out
     assert rc == 0
@@ -145,7 +145,6 @@ def _patch_offline_aware(monkeypatch, calls, fail_lines):
 
 def test_offline_cache_miss_retries_once_online(tmp_path, monkeypatch, capsys):
     monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
-    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path / "empty-cache"))
     calls = []
     _patch_offline_aware(monkeypatch, calls, [
         "Traceback (most recent call last):\n",
@@ -191,27 +190,26 @@ def test_callers_own_offline_setting_is_never_overridden(tmp_path, monkeypatch):
 
 # --- provenance in the sidecar ------------------------------------------------
 
-def _ref(cache, repo_dir, commit):
-    ref = cache / repo_dir / "refs" / "main"
-    ref.parent.mkdir(parents=True)
-    ref.write_text(commit + "\n", encoding="utf-8")
-
-
-def test_sidecar_records_offline_mode_and_model_revisions(tmp_path, monkeypatch):
+def test_sidecar_records_offline_mode_and_this_runs_model_loads(tmp_path, monkeypatch):
     monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
-    cache = tmp_path / "hub"
-    _ref(cache, "models--datalab-to--surya-ocr-2-gguf", "9e84705e")
-    _ref(cache, "models--datalab-to--surya_layout2", "1234abcd")
-    _ref(cache, "models--someone-else--unrelated", "ffff")
-    monkeypatch.setenv("HF_HUB_CACHE", str(cache))
     seen = []
     fixtures.patch_marker(monkeypatch, convert)
     inner = convert.subprocess.Popen
 
     def popen(cmd, *a, **k):
-        if "--output_dir" in cmd:
-            seen.append(k.get("env", {}).get("HF_HUB_OFFLINE"))
-        return inner(cmd, *a, **k)
+        proc = inner(cmd, *a, **k)
+        if "--output_dir" not in cmd:
+            return proc
+        seen.append(k.get("env", {}).get("HF_HUB_OFFLINE"))
+        # What marker_guarded.py prints for each model it resolves; a
+        # malformed line must be ignored, not half-parsed.
+        return fixtures._FakeProc(lines=(
+            "Loaded detection model\n",
+            convert.MODEL_LOAD_PREFIX + "datalab-to/surya_layout2 0aee81d5\n",
+            convert.MODEL_LOAD_PREFIX + "datalab-to/surya-ocr-2-gguf 9e84705e\n",
+            convert.MODEL_LOAD_PREFIX + "garbled\n",
+            "Saved output\n",
+        ))
 
     monkeypatch.setattr(convert.subprocess, "Popen", popen)
     pdf = fixtures.build_text_pdf(tmp_path, pages=1)
@@ -223,26 +221,18 @@ def test_sidecar_records_offline_mode_and_model_revisions(tmp_path, monkeypatch)
     assert sidecar["hf_hub_offline"] is True
     assert sidecar["model_revisions"] == {
         "datalab-to/surya-ocr-2-gguf": "9e84705e",
-        "datalab-to/surya_layout2": "1234abcd",
+        "datalab-to/surya_layout2": "0aee81d5",
     }
     assert report.model_revisions == sidecar["model_revisions"]
     assert isinstance(sidecar["backend_versions"], dict)
 
 
-def test_hf_cache_dir_precedence(monkeypatch, tmp_path):
-    for var in ("HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE", "HF_HOME", "XDG_CACHE_HOME"):
-        monkeypatch.delenv(var, raising=False)
-    assert convert._hf_hub_cache_dir() == convert.Path.home() / ".cache/huggingface/hub"
-    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
-    assert convert._hf_hub_cache_dir() == tmp_path / "xdg/huggingface/hub"
-    monkeypatch.setenv("HF_HOME", str(tmp_path / "home"))
-    assert convert._hf_hub_cache_dir() == tmp_path / "home/hub"
-    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path / "direct"))
-    assert convert._hf_hub_cache_dir() == tmp_path / "direct"
-
-
-def test_model_revisions_tolerates_a_missing_cache(tmp_path):
-    assert convert._marker_model_revisions(tmp_path / "nope") == {}
+@pytest.mark.parametrize("value, want", [
+    (None, False), ("1", True), ("ON", True), ("yes", True), (" True ", True),
+    ("0", False), ("off", False), ("", False),
+])
+def test_hf_offline_flag_uses_huggingface_truth_table(value, want):
+    assert convert._hf_flag_true(value) is want
 
 
 def test_package_versions_read_from_the_venv(tmp_path):

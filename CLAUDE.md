@@ -45,7 +45,7 @@ marker 2 needs `llama-server` (`brew install llama.cpp`) for its CPU/MPS backend
 marker 2 prints almost nothing while it OCRs (the OCR runs inside llama-server, and recognition and layout no longer draw progress bars). To compensate, `convert_with_marker` prints a `[heartbeat]` line whenever marker has been quiet for `SOURCECONVERT_MARKER_HEARTBEAT_SECS` seconds (default 120; `0` turns it off). The line shows elapsed time and the CPU used by marker's whole process tree. If a conversion log has no heartbeat for longer than that interval, convert.py itself has stalled.
 
 marker runs with `HF_HUB_OFFLINE=1`, so every conversion loads the cached model revision and never pulls a new one mid-batch. If a model is not cached, marker is retried once online. If you set `HF_HUB_OFFLINE` yourself, your value is respected. The sidecar records what was loaded:
-- `model_revisions`: each `datalab-to` repo's `refs/main` commit.
+- `model_revisions`: each Hugging Face repo marker loaded, with the snapshot commit it loaded, as reported from inside the run by `marker_guarded.py`. Models surya fetches from its own S3 store rather than the Hub (text detection, OCR-error detection) are not covered.
 - `backend_versions`: the `marker-pdf` and `surya-ocr` versions.
 - `hf_hub_offline`.
 

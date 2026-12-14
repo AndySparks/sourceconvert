@@ -3622,6 +3622,17 @@ _HF_OFFLINE_MISS_MARKERS = (
 )
 
 
+# Printed by marker_guarded.py (record_model_loads) for each model it resolves.
+MODEL_LOAD_PREFIX = "sourceconvert: hf-model "
+
+# huggingface_hub's own truth table for boolean env vars (constants.py).
+_HF_TRUE_VALUES = {"1", "ON", "YES", "TRUE"}
+
+
+def _hf_flag_true(value):
+    return value is not None and value.strip().upper() in _HF_TRUE_VALUES
+
+
 def _heartbeat_interval():
     """Seconds between heartbeats; 0 disables. Bad values fall back to the default."""
     raw = os.environ.get(MARKER_HEARTBEAT_ENV, "").strip()
@@ -3791,11 +3802,14 @@ def _marker_env():
 def _run_marker_once(cmd, env, write_lock):
     """Spawn marker, relay its output, heartbeat while it is quiet.
 
-    Returns (returncode, tail, offline_miss) where `offline_miss` says the
-    output carried a huggingface_hub offline cache-miss signature.
+    Returns (returncode, tail, offline_miss, model_loads): `offline_miss` says
+    the output carried a huggingface_hub offline cache-miss signature, and
+    `model_loads` maps repo -> commit for every model marker_guarded.py
+    reported loading (empty when marker ran unguarded).
     """
     tail = collections.deque(maxlen=40)
     offline_miss = False
+    model_loads = {}
     proc = subprocess.Popen(
         cmd,
         stdout=subprocess.PIPE,
@@ -3811,6 +3825,10 @@ def _run_marker_once(cmd, env, write_lock):
             tail.append(line)
             if not offline_miss and any(m in line for m in _HF_OFFLINE_MISS_MARKERS):
                 offline_miss = True
+            if line.startswith(MODEL_LOAD_PREFIX):
+                fields = line[len(MODEL_LOAD_PREFIX):].split()
+                if len(fields) == 2:
+                    model_loads[fields[0]] = fields[1]
             with write_lock:
                 sys.stdout.write(line)
                 sys.stdout.flush()
@@ -3822,7 +3840,7 @@ def _run_marker_once(cmd, env, write_lock):
         sys.stdout.write(
             f"  marker exited {returncode} after {_fmt_duration(elapsed)}\n")
         sys.stdout.flush()
-    return returncode, tail, offline_miss
+    return returncode, tail, offline_miss, model_loads
 
 
 def _clear_dir(path):
@@ -3831,46 +3849,6 @@ def _clear_dir(path):
             shutil.rmtree(child)
         else:
             child.unlink()
-
-
-def _hf_hub_cache_dir():
-    """Where huggingface_hub keeps its cache, by its own precedence rules."""
-    env = os.environ
-    if env.get("HF_HUB_CACHE"):
-        return Path(env["HF_HUB_CACHE"]).expanduser()
-    if env.get("HUGGINGFACE_HUB_CACHE"):
-        return Path(env["HUGGINGFACE_HUB_CACHE"]).expanduser()
-    if env.get("HF_HOME"):
-        return Path(env["HF_HOME"]).expanduser() / "hub"
-    xdg = env.get("XDG_CACHE_HOME")
-    base = Path(xdg).expanduser() if xdg else Path.home() / ".cache"
-    return base / "huggingface" / "hub"
-
-
-def _marker_model_revisions(cache_dir=None):
-    """{repo_id: commit} for every datalab-to model in the HF cache.
-
-    The commit is `refs/main` -- the revision huggingface_hub resolves to,
-    and under HF_HUB_OFFLINE=1 the one the run actually loaded. Only
-    `datalab-to` repos are reported: those are surya's and marker's models;
-    anything else in a shared cache is not this conversion's business.
-    """
-    cache_dir = Path(cache_dir) if cache_dir else _hf_hub_cache_dir()
-    revisions = {}
-    try:
-        entries = sorted(cache_dir.glob("models--datalab-to--*"))
-    except OSError:
-        return revisions
-    for entry in entries:
-        ref = entry / "refs" / "main"
-        try:
-            commit = ref.read_text(encoding="utf-8").strip()
-        except OSError:
-            continue
-        if commit:
-            repo = entry.name[len("models--"):].replace("--", "/", 1)
-            revisions[repo] = commit
-    return revisions
 
 
 def _marker_package_versions(interpreter):
@@ -4004,7 +3982,7 @@ def convert_with_marker(pdf_path, output_dir, marker_args=None,
         env, offline_imposed = _marker_env()
         hf_offline = env.get("HF_HUB_OFFLINE")
         write_lock = threading.Lock()
-        returncode, tail, offline_miss = _run_marker_once(cmd, env, write_lock)
+        returncode, tail, offline_miss, model_loads = _run_marker_once(cmd, env, write_lock)
         if returncode != 0 and offline_imposed and offline_miss:
             # A model marker needs is not in the local cache yet (a fresh
             # install, or an upgrade that names a new model). Fetch it once,
@@ -4014,7 +3992,7 @@ def convert_with_marker(pdf_path, output_dir, marker_args=None,
             _clear_dir(tmpdir)
             env.pop("HF_HUB_OFFLINE", None)
             hf_offline = None
-            returncode, tail, _ = _run_marker_once(cmd, env, write_lock)
+            returncode, tail, _, model_loads = _run_marker_once(cmd, env, write_lock)
         if returncode != 0:
             raise ConversionError(f"Marker error: {''.join(tail)}")
 
@@ -4061,8 +4039,8 @@ def convert_with_marker(pdf_path, output_dir, marker_args=None,
             output=str(target),
             method="marker",
         )
-        report.hf_hub_offline = hf_offline == "1"
-        report.model_revisions = _marker_model_revisions()
+        report.hf_hub_offline = _hf_flag_true(hf_offline)
+        report.model_revisions = dict(sorted(model_loads.items()))
         report.backend_versions = _marker_package_versions(
             cmd[0] if cmd[0] != "marker_single" else None)
         # Count pages in the source PDF for the report.

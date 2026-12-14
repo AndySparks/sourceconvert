@@ -69,3 +69,45 @@ def test_the_patch_point_exists_in_the_installed_marker():
             "assert hasattr(o, 'text_from_rendered'); "
             "assert 'text_from_rendered(rendered)' in inspect.getsource(o.save_output)")
     subprocess.run([str(ROOT / ".venv-marker/bin/python"), "-c", code], check=True, timeout=120)
+
+
+# --- model provenance: what this run actually loaded (2026-12-14) ------------
+
+@pytest.mark.parametrize("path, want", [
+    ("/u/.cache/huggingface/hub/models--datalab-to--surya-ocr-2-gguf/snapshots/"
+     "9e84705eba309a1db6799078fb55566bade873c2/surya-2.gguf",
+     ("datalab-to/surya-ocr-2-gguf", "9e84705eba309a1db6799078fb55566bade873c2")),
+    # snapshot_download returns the snapshot directory itself
+    ("/c/hub/models--datalab-to--surya_layout2/snapshots/0aee81d5", ("datalab-to/surya_layout2", "0aee81d5")),
+    ("/some/local/model.gguf", None),
+    ("/c/hub/models--x--y/blobs/abc", None),
+])
+def test_model_from_path(path, want):
+    assert mg.model_from_path(path) == want
+
+
+def test_record_model_loads_prints_each_resolution(capsys):
+    class Hub:
+        @staticmethod
+        def hf_hub_download(repo_id, filename):
+            return f"/c/models--{repo_id.replace('/', '--')}/snapshots/abc1234/{filename}"
+
+        @staticmethod
+        def snapshot_download(repo_id, **kw):
+            return "/not/a/cache/path"
+
+    mg.record_model_loads(Hub)
+    assert Hub.hf_hub_download(repo_id="datalab-to/surya-ocr-2-gguf", filename="m.gguf").endswith("m.gguf")
+    assert Hub.snapshot_download("local") == "/not/a/cache/path"
+    err = capsys.readouterr().err.splitlines()
+    assert err == [f"{mg.MODEL_LOAD_PREFIX}datalab-to/surya-ocr-2-gguf abc1234"]
+    # convert.py parses exactly what the guard prints.
+    assert mg.MODEL_LOAD_PREFIX == convert.MODEL_LOAD_PREFIX
+
+
+def test_model_loads_are_recorded_before_surya_binds_the_name():
+    # surya does `from huggingface_hub import hf_hub_download` at import, so
+    # the wrapper must be installed before marker is imported in main().
+    src = (ROOT / "marker_guarded.py").read_text()
+    main = src[src.index("def main()"):]
+    assert main.index("record_model_loads(") < main.index("from marker.")
