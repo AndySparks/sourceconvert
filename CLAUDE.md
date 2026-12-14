@@ -42,6 +42,13 @@ The marginal cost of completeness is near zero with AI. Do the whole thing. Do i
 
 marker 2 needs `llama-server` (`brew install llama.cpp`) for its CPU/MPS backend, and fails at the END of a conversion without it. All flags `convert.py` passes (`--paginate_output`, `--keep_pageheader_in_output`, `--keep_pagefooter_in_output`, `--disable_image_extraction`, `--output_dir`) exist in 2.0 and were checked against its `--help`. See `8-DECISIONS/2026-08-17-marker-2-adoption.md`.
 
+marker 2 prints almost nothing while it OCRs (the OCR runs inside llama-server, and recognition and layout no longer draw progress bars). To compensate, `convert_with_marker` prints a `[heartbeat]` line whenever marker has been quiet for `SOURCECONVERT_MARKER_HEARTBEAT_SECS` seconds (default 120; `0` turns it off). The line shows elapsed time and the CPU used by marker's whole process tree. If a conversion log has no heartbeat for longer than that interval, convert.py itself has stalled.
+
+marker runs with `HF_HUB_OFFLINE=1`, so every conversion loads the cached model revision and never pulls a new one mid-batch. If a model is not cached, marker is retried once online. If you set `HF_HUB_OFFLINE` yourself, your value is respected. The sidecar records what was loaded:
+- `model_revisions`: each `datalab-to` repo's `refs/main` commit.
+- `backend_versions`: the `marker-pdf` and `surya-ocr` versions.
+- `hf_hub_offline`.
+
 ## Verifying a scan's page numbers
 
 `convert.py` reads printed folios where it can and **interpolates** the rest from a consensus offset. The report now records `page_map` entries with `method: observed | inferred | none`, bound to original/output SHA-256. Downstream consumers can distinguish observed numbers from interpolation; older reports cannot. The failure it cannot survive is a **pagination shift** — an unnumbered plate section or bound-in map — because one constant offset is then applied over the top and every folio past it is smoothly, self-consistently wrong.

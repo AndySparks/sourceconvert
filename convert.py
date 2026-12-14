@@ -35,6 +35,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import traceback
 from pathlib import Path
@@ -3596,6 +3597,308 @@ def warn_if_memory_is_tight(page_count=None):
     return free_gb
 
 
+# --- marker liveness, offline model loading, model provenance -----------------
+#
+# marker 2 / surya 0.22 (installed 2026-09-21) moved OCR into a spawned
+# `llama-server` and dropped the tqdm bars from recognition and layout. A
+# conversion log went from ~500 KB of progress to ~1 KB of startup lines and
+# then nothing for an hour, so a working run and a hung one looked identical.
+# The heartbeat below is the progress signal marker no longer prints: elapsed
+# time plus the CPU time of marker and every process under it (llama-server
+# does the OCR, so marker's own CPU alone would understate the work).
+
+MARKER_HEARTBEAT_ENV = "SOURCECONVERT_MARKER_HEARTBEAT_SECS"
+MARKER_HEARTBEAT_DEFAULT_SECS = 120
+
+# Text a huggingface_hub cache miss produces under HF_HUB_OFFLINE=1. Any of
+# them in marker's output means the run failed for want of a download, and is
+# worth one retry online.
+_HF_OFFLINE_MISS_MARKERS = (
+    "LocalEntryNotFoundError",
+    "OfflineModeIsEnabled",
+    "outgoing traffic has been disabled",
+    "Cannot find the requested files in the disk cache",
+    "HF_HUB_OFFLINE",
+)
+
+
+def _heartbeat_interval():
+    """Seconds between heartbeats; 0 disables. Bad values fall back to the default."""
+    raw = os.environ.get(MARKER_HEARTBEAT_ENV, "").strip()
+    if not raw:
+        return MARKER_HEARTBEAT_DEFAULT_SECS
+    try:
+        value = float(raw)
+    except ValueError:
+        return MARKER_HEARTBEAT_DEFAULT_SECS
+    return max(value, 0.0)
+
+
+def _parse_ps_time(text):
+    """`ps -o time=` to seconds. macOS prints `M:SS.ss` (minutes unbounded);
+    procps prints `[DD-]HH:MM:SS`. Returns None for anything else."""
+    text = text.strip()
+    if not text:
+        return None
+    days = 0
+    if "-" in text:
+        d, _, text = text.partition("-")
+        try:
+            days = int(d)
+        except ValueError:
+            return None
+    try:
+        parts = [float(p) for p in text.split(":")]
+    except ValueError:
+        return None
+    seconds = 0.0
+    for p in parts:
+        seconds = seconds * 60 + p
+    return days * 86400 + seconds
+
+
+def _process_tree_cpu(root_pid):
+    """(cpu_seconds, process_count) for `root_pid` and all its descendants.
+
+    One `ps` over every process, then a walk down from the root. Returns None
+    when ps is unavailable or the root is already gone -- the heartbeat then
+    reports elapsed time alone rather than a misleading zero.
+    """
+    if not root_pid:
+        return None
+    try:
+        out = subprocess.run(
+            ["ps", "-axo", "pid=,ppid=,time="],
+            capture_output=True, text=True, timeout=10,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    children = collections.defaultdict(list)
+    cpu = {}
+    for line in out.splitlines():
+        fields = line.split()
+        if len(fields) < 3:
+            continue
+        try:
+            pid, ppid = int(fields[0]), int(fields[1])
+        except ValueError:
+            continue
+        seconds = _parse_ps_time(fields[2])
+        if seconds is None:
+            continue
+        cpu[pid] = seconds
+        children[ppid].append(pid)
+    if root_pid not in cpu:
+        return None
+    total, count, stack = 0.0, 0, [root_pid]
+    while stack:
+        pid = stack.pop()
+        if pid not in cpu:
+            continue
+        total += cpu[pid]
+        count += 1
+        stack.extend(children.get(pid, ()))
+    return total, count
+
+
+def _fmt_duration(seconds):
+    seconds = int(seconds)
+    h, rem = divmod(seconds, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h}h{m:02d}m{s:02d}s" if h else f"{m}m{s:02d}s"
+
+
+class _MarkerHeartbeat:
+    """Print a liveness line while marker runs, whenever it has been quiet.
+
+    Only fires after `interval` seconds with no output from marker, so a
+    chatty phase (detection still prints a bar) is not interleaved with
+    heartbeats. `write_lock` is shared with the loop relaying marker's own
+    output so the two never tear each other's lines.
+
+    The CPU figure covers marker's own process tree. surya spawns llama-server
+    as a child (start_new_session, but the parent link stands), so a lone
+    conversion counts it. A second, concurrent conversion *attaches* to the
+    first one's server instead of spawning (surya's attach_or_spawn), and its
+    CPU then reads flat while its OCR runs in the other tree -- elapsed time
+    is the honest signal for that case.
+    """
+
+    def __init__(self, proc, interval, write_lock, clock=time.monotonic):
+        self.proc = proc
+        self.interval = interval
+        self.lock = write_lock
+        self.clock = clock
+        self.started = clock()
+        self.last_output = self.started
+        self.beats = 0
+        self._stop = threading.Event()
+        self._thread = None
+
+    def saw_output(self):
+        self.last_output = self.clock()
+
+    def line(self):
+        now = self.clock()
+        parts = [f"  [heartbeat] marker running {_fmt_duration(now - self.started)}"]
+        tree = _process_tree_cpu(getattr(self.proc, "pid", None))
+        if tree is not None:
+            cpu, count = tree
+            parts.append(f"cpu {_fmt_duration(cpu)} across {count} process(es)")
+        parts.append(f"quiet {_fmt_duration(now - self.last_output)}")
+        return "; ".join(parts)
+
+    def _run(self):
+        while not self._stop.wait(self.interval):
+            if self.clock() - self.last_output < self.interval:
+                continue
+            text = self.line()
+            with self.lock:
+                sys.stdout.write(text + "\n")
+                sys.stdout.flush()
+            self.beats += 1
+
+    def start(self):
+        if self.interval > 0:
+            self._thread = threading.Thread(
+                target=self._run, name="marker-heartbeat", daemon=True)
+            self._thread.start()
+        return self
+
+    def stop(self):
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=5)
+
+
+def _marker_env():
+    """The environment marker runs in, and whether HF offline mode was imposed.
+
+    Every model marker 2 needs from the Hugging Face Hub is already in the
+    local cache, but huggingface_hub still asks the Hub for the latest
+    revision on each load -- which is how a new snapshot directory appeared in
+    the cache mid-run on 2026-12-14 with no deliberate upgrade. Offline mode
+    pins each run to the cached revision. A caller who set HF_HUB_OFFLINE
+    themselves (either way) is left alone.
+    """
+    env = os.environ.copy()
+    if "HF_HUB_OFFLINE" in env:
+        return env, False
+    env["HF_HUB_OFFLINE"] = "1"
+    return env, True
+
+
+def _run_marker_once(cmd, env, write_lock):
+    """Spawn marker, relay its output, heartbeat while it is quiet.
+
+    Returns (returncode, tail, offline_miss) where `offline_miss` says the
+    output carried a huggingface_hub offline cache-miss signature.
+    """
+    tail = collections.deque(maxlen=40)
+    offline_miss = False
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+        env=env,
+    )
+    beat = _MarkerHeartbeat(proc, _heartbeat_interval(), write_lock).start()
+    try:
+        for line in proc.stdout:
+            beat.saw_output()
+            tail.append(line)
+            if not offline_miss and any(m in line for m in _HF_OFFLINE_MISS_MARKERS):
+                offline_miss = True
+            with write_lock:
+                sys.stdout.write(line)
+                sys.stdout.flush()
+        returncode = proc.wait()
+    finally:
+        beat.stop()
+    elapsed = beat.clock() - beat.started
+    with write_lock:
+        sys.stdout.write(
+            f"  marker exited {returncode} after {_fmt_duration(elapsed)}\n")
+        sys.stdout.flush()
+    return returncode, tail, offline_miss
+
+
+def _clear_dir(path):
+    for child in Path(path).iterdir():
+        if child.is_dir() and not child.is_symlink():
+            shutil.rmtree(child)
+        else:
+            child.unlink()
+
+
+def _hf_hub_cache_dir():
+    """Where huggingface_hub keeps its cache, by its own precedence rules."""
+    env = os.environ
+    if env.get("HF_HUB_CACHE"):
+        return Path(env["HF_HUB_CACHE"]).expanduser()
+    if env.get("HUGGINGFACE_HUB_CACHE"):
+        return Path(env["HUGGINGFACE_HUB_CACHE"]).expanduser()
+    if env.get("HF_HOME"):
+        return Path(env["HF_HOME"]).expanduser() / "hub"
+    xdg = env.get("XDG_CACHE_HOME")
+    base = Path(xdg).expanduser() if xdg else Path.home() / ".cache"
+    return base / "huggingface" / "hub"
+
+
+def _marker_model_revisions(cache_dir=None):
+    """{repo_id: commit} for every datalab-to model in the HF cache.
+
+    The commit is `refs/main` -- the revision huggingface_hub resolves to,
+    and under HF_HUB_OFFLINE=1 the one the run actually loaded. Only
+    `datalab-to` repos are reported: those are surya's and marker's models;
+    anything else in a shared cache is not this conversion's business.
+    """
+    cache_dir = Path(cache_dir) if cache_dir else _hf_hub_cache_dir()
+    revisions = {}
+    try:
+        entries = sorted(cache_dir.glob("models--datalab-to--*"))
+    except OSError:
+        return revisions
+    for entry in entries:
+        ref = entry / "refs" / "main"
+        try:
+            commit = ref.read_text(encoding="utf-8").strip()
+        except OSError:
+            continue
+        if commit:
+            repo = entry.name[len("models--"):].replace("--", "/", 1)
+            revisions[repo] = commit
+    return revisions
+
+
+def _marker_package_versions(interpreter):
+    """{"marker-pdf": ..., "surya-ocr": ...} installed beside marker's interpreter.
+
+    Read from the venv's dist-info METADATA rather than by running the
+    interpreter: no subprocess, nothing to time out, and `interpreter` is
+    used unresolved because a venv's python is a symlink out of the venv.
+    Missing packages are simply absent from the result.
+    """
+    if not interpreter:
+        return {}
+    venv = Path(interpreter).parent.parent
+    versions = {}
+    for dist, name in (("marker_pdf", "marker-pdf"), ("surya_ocr", "surya-ocr")):
+        for meta in sorted(venv.glob(f"lib/python*/site-packages/{dist}-*.dist-info/METADATA")):
+            try:
+                for line in meta.read_text(encoding="utf-8", errors="replace").splitlines():
+                    if line.startswith("Version:"):
+                        versions[name] = line.split(":", 1)[1].strip()
+                        break
+            except OSError:
+                continue
+            if name in versions:
+                break
+    return versions
+
+
 MARKER_GUARDED = Path(__file__).resolve().parent / "marker_guarded.py"
 
 
@@ -3695,19 +3998,23 @@ def convert_with_marker(pdf_path, output_dir, marker_args=None,
         # them entirely, so a backgrounded run looked identical to a hung
         # one until it finished. We keep a rolling tail for the error
         # message instead.
-        tail = collections.deque(maxlen=40)
-        proc = subprocess.Popen(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            bufsize=1,
-        )
-        for line in proc.stdout:
-            tail.append(line)
-            sys.stdout.write(line)
-            sys.stdout.flush()
-        returncode = proc.wait()
+        #
+        # marker 2 prints almost nothing while it OCRs, so a heartbeat line
+        # stands in for the progress bars it dropped (see _MarkerHeartbeat).
+        env, offline_imposed = _marker_env()
+        hf_offline = env.get("HF_HUB_OFFLINE")
+        write_lock = threading.Lock()
+        returncode, tail, offline_miss = _run_marker_once(cmd, env, write_lock)
+        if returncode != 0 and offline_imposed and offline_miss:
+            # A model marker needs is not in the local cache yet (a fresh
+            # install, or an upgrade that names a new model). Fetch it once,
+            # online, from an empty scratch dir; the next run is offline again.
+            print("  marker needs a model that is not cached; "
+                  "retrying once with Hugging Face downloads allowed")
+            _clear_dir(tmpdir)
+            env.pop("HF_HUB_OFFLINE", None)
+            hf_offline = None
+            returncode, tail, _ = _run_marker_once(cmd, env, write_lock)
         if returncode != 0:
             raise ConversionError(f"Marker error: {''.join(tail)}")
 
@@ -3754,6 +4061,10 @@ def convert_with_marker(pdf_path, output_dir, marker_args=None,
             output=str(target),
             method="marker",
         )
+        report.hf_hub_offline = hf_offline == "1"
+        report.model_revisions = _marker_model_revisions()
+        report.backend_versions = _marker_package_versions(
+            cmd[0] if cmd[0] != "marker_single" else None)
         # Count pages in the source PDF for the report.
         import fitz
         try:
