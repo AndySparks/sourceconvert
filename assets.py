@@ -108,6 +108,13 @@ def find_vector_regions(page: fitz.Page) -> List[fitz.Rect]:
         rect = d.get("rect")
         if rect is None or rect.is_empty:
             continue
+        # A single primitive spanning the whole page is page furniture -- a
+        # background fill, a frame, or header and footer bands drawn as one
+        # path (Preprints.org) -- never a figure. Clustering it would make
+        # the whole page one region and drop the page's text layer. A real
+        # figure is still found from its other primitives.
+        if _covers_page(rect, page):
+            continue
         boxes.append(fitz.Rect(rect))
 
     # Merge until stable.
