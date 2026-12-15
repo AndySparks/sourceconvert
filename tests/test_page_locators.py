@@ -632,3 +632,37 @@ def test_misread_folio_is_suppressed_and_warned_in_markdown(tmp_path):
     assert len(misread) == 1
     assert "'99'" in misread[0]
     assert "OCR misread" in misread[0]
+
+
+# --- "N of M" folios ---------------------------------------------------------
+# Preprints.org / MDPI print "9 of 63" at the top right of every page after the
+# cover. The capture only knew a bare number, so a 64-page preprint with a
+# folio on 63 pages came out pdf_only (preprints202612.1538.v1, 2026-12-15).
+
+
+def _n_of_m_pages(total=12):
+    pages = [(1, "Cover sheet\nNo folio here\nBody of the cover")]
+    for i in range(2, total + 1):
+        pages.append((i, f"{i - 1} of {total - 1}\nBody text of page {i} goes here.\nMore body."))
+    return pages
+
+
+def test_n_of_m_folio_is_captured_and_stripped():
+    import convert
+    result = convert._strip_running_headers(_n_of_m_pages())
+    by_page = {p: (t, pp) for p, t, pp in result}
+    assert by_page[1][1] is None
+    for i in range(2, 13):
+        text, printed = by_page[i]
+        assert printed == str(i - 1)
+        assert f"of 11" not in text
+
+
+def test_n_of_m_prose_line_without_repeating_total_is_not_a_folio():
+    import convert
+    pages = [(i, f"Body text of page {i}.\nMore body here.") for i in range(1, 11)]
+    pages[4] = (5, "3 of 10\nBody text of page 5.\nMore body here.")
+    result = convert._strip_running_headers(pages)
+    by_page = {p: (t, pp) for p, t, pp in result}
+    assert by_page[5][1] is None
+    assert "3 of 10" in by_page[5][0]

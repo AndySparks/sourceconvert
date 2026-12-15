@@ -720,6 +720,9 @@ def _collapse_spaced_letters(text):
     return text
 
 
+_N_OF_M_FOLIO_RE = re.compile(r'^(\d{1,4})\s+of\s+(\d{1,4})$')
+
+
 def _strip_running_headers(pages_text):
     """Detect and remove running headers and footers from page texts.
 
@@ -843,6 +846,19 @@ def _strip_running_headers(pages_text):
         r'^\s*[ivxlc]{1,7}\s*$', re.I
     )
 
+    # "N of M" folios (Preprints.org / MDPI: "9 of 63" at top right). The
+    # total M is the corroboration: it repeats on every numbered page, so a
+    # total seen on fewer than `threshold` pages is prose ("3 of 10"), never
+    # a folio. Both the strip and the capture require a confirmed total.
+    of_total_counts = Counter()
+    for _, text in pages_text:
+        lines = [l.strip() for l in text.split('\n') if l.strip()]
+        for l in lines[:3] + lines[-3:]:
+            m = _N_OF_M_FOLIO_RE.match(l)
+            if m:
+                of_total_counts[m.group(2)] += 1
+    of_totals = {t for t, c in of_total_counts.items() if c >= threshold}
+
     result = []
     for page_num, text in pages_text:
         lines = text.split('\n')
@@ -903,6 +919,14 @@ def _strip_running_headers(pages_text):
                 elif _is_roman_page_number(stripped.strip()):
                     page_printed_candidates.append((0 if is_near_bottom else 1, stripped))
                 continue
+
+            if (is_near_top or is_near_bottom) and of_totals:
+                m_of = _N_OF_M_FOLIO_RE.match(stripped)
+                if (m_of and m_of.group(2) in of_totals
+                        and 1 <= int(m_of.group(1)) <= int(m_of.group(2))):
+                    page_printed_candidates.append(
+                        (0 if is_near_bottom else 1, m_of.group(1)))
+                    continue
 
             # Strip "CHAPTER TITLE | page" or "page | BOOK TITLE" running headers
             # (common in O'Reilly and similar publishers)
